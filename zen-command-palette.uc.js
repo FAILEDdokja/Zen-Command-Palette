@@ -1004,7 +1004,7 @@
       command: () => {
         if (gURLBar.searchMode?.engineName)
           gURLBar.searchMode = null;
-        gURLBar.value = PREFS2.prefix, gURLBar.focus(), gZenUIManager.onUrlbarOpen(), gZenUIManager.onFloatingURLBarOpen();
+        gURLBar.value = "", gURLBar.focus(), gZenUIManager.onUrlbarOpen(), gZenUIManager.onFloatingURLBarOpen();
       },
       tags: ["commands", "palette", "all", "shortcuts"],
       openUrl: !0
@@ -1453,12 +1453,18 @@
   }
   // command-palette/dynamic-commands/tabs.js
   async function generateActiveTabCommands() {
-    let commands = [], tabs = window.gZenWorkspaces?.workspaceEnabled ? window.gZenWorkspaces.allStoredTabs : Array.from(gBrowser.tabs);
-    for (let tab of tabs) {
+    let commands = [], tabs = window.gZenWorkspaces?.workspaceEnabled ? window.gZenWorkspaces.allStoredTabs : Array.from(gBrowser.tabs), activeTab = gBrowser?.selectedTab, orderedTabs = [], seenTabs = /* @__PURE__ */ new Set;
+    if (activeTab)
+      orderedTabs.push(activeTab), seenTabs.add(activeTab);
+    for (let tab of tabs)
+      if (!seenTabs.has(tab))
+        orderedTabs.push(tab), seenTabs.add(tab);
+    for (let tab of orderedTabs) {
       if (!tab.linkedBrowser)
         continue;
       if (tab.hasAttribute("zen-empty-tab"))
         continue;
+      let tabUrl = tab.linkedBrowser.currentURI?.spec || "";
       commands.push({
         key: `switch-tab:${tab.label}`,
         label: `Switch to Tab: ${tab.label}`,
@@ -1468,9 +1474,9 @@
           else
             gBrowser.selectedTab = tab;
         },
-        condition: () => gBrowser.selectedTab !== tab,
         icon: tab.image || "chrome://browser/skin/zen-icons/tab.svg",
-        tags: ["tab", "switch", "active", tab.label.toLowerCase()]
+        tags: ["tab", "switch", "active", tab.label.toLowerCase(), tabUrl.toLowerCase()].filter(Boolean),
+        _isActiveTab: tab === activeTab
       });
     }
     return commands;
@@ -4004,6 +4010,100 @@
     } catch {}
   }
 
+  // command-palette/scoped-search.js
+  function parseScopedSearch(input) {
+    if (!input)
+      return null;
+    let match = input.match(/^@(tabs|bookmarks|history|closed)(?:\s+(.*))?$/i);
+    if (!match)
+      return null;
+    return {
+      scope: match[1].toLowerCase(),
+      query: (match[2] || "").trim()
+    };
+  }
+  function getPlacesUtils() {
+    return window.PlacesUtils || ChromeUtils.importESModule("resource://gre/modules/PlacesUtils.sys.mjs").PlacesUtils;
+  }
+  function getSessionStore() {
+    return window.SessionStore || ChromeUtils.importESModule("resource:///modules/sessionstore/SessionStore.sys.mjs").SessionStore;
+  }
+  async function getScopedSearchResults(scope, query, maxResults) {
+    switch (scope) {
+      case "tabs": {
+        let tabCommands = await generateActiveTabCommands();
+        if (!query)
+          return tabCommands.slice(0, maxResults);
+        let scored = tabCommands.map((cmd) => ({
+          cmd,
+          score: bestFuzzyScore([cmd.label, ...cmd.tags || []], query)
+        })).filter((item) => item.score > 0);
+        scored.sort((a, b) => {
+          if (b.score !== a.score)
+            return b.score - a.score;
+          return (b.cmd._isActiveTab ? 1 : 0) - (a.cmd._isActiveTab ? 1 : 0);
+        });
+        return scored.map((item) => item.cmd).slice(0, maxResults);
+      }
+      case "bookmarks": {
+        let PlacesUtils2 = getPlacesUtils(), items = query ? await PlacesUtils2.bookmarks.search({ query }) : await PlacesUtils2.bookmarks.getRecent(maxResults);
+        return items.filter((b) => b && b.type === PlacesUtils2.bookmarks.TYPE_BOOKMARK && b.url).slice(0, maxResults).map((b) => ({
+          key: `scope-bookmark:${b.guid || b.url}`,
+          label: b.title || b.url,
+          prettyName: b.url,
+          command: () => openLink(b.url, "new tab"),
+          icon: `page-icon:${b.url}`,
+          transient: !0
+        }));
+      }
+      case "history": {
+        let PlacesUtils2 = getPlacesUtils(), db = await PlacesUtils2.promiseDBConnection(), rows;
+        if (query) {
+          let escaped = query.toLowerCase().replace(/[\\%_]/g, "\\$&");
+          rows = await db.execute("SELECT url, title FROM moz_places WHERE hidden = 0 AND visit_count > 0 AND (LOWER(IFNULL(title, '')) LIKE :like ESCAPE '\\' OR LOWER(url) LIKE :like ESCAPE '\\') ORDER BY frecency DESC, last_visit_date DESC LIMIT :limit", {
+            like: `%${escaped}%`,
+            limit: maxResults
+          });
+        } else
+          rows = await db.execute("SELECT url, title FROM moz_places WHERE hidden = 0 AND visit_count > 0 ORDER BY last_visit_date DESC LIMIT :limit", { limit: maxResults });
+        return rows.map((row) => {
+          let url = row.getResultByName("url"), title = row.getResultByName("title") || url;
+          return {
+            key: `scope-history:${url}`,
+            label: title,
+            prettyName: url,
+            command: () => openLink(url, "new tab"),
+            icon: `page-icon:${url}`,
+            transient: !0
+          };
+        });
+      }
+      case "closed": {
+        let SessionStore2 = getSessionStore(), rawData = typeof SessionStore2.getClosedTabDataForWindow === "function" ? SessionStore2.getClosedTabDataForWindow(window) : SessionStore2.getClosedTabData(window), closedTabs = typeof rawData === "string" ? JSON.parse(rawData) : Array.isArray(rawData) ? rawData : [], entries = closedTabs.map((item, idx) => {
+          let stateEntries = item.state?.entries, activeEntry = stateEntries?.[item.state?.index - 1] || stateEntries?.[stateEntries?.length - 1], url = activeEntry?.url || "", title = item.title || activeEntry?.title || url || "Closed Tab", icon = item.image || (url ? `page-icon:${url}` : "chrome://browser/skin/zen-icons/tab.svg");
+          return { idx, title, url, icon };
+        });
+        if (query) {
+          let lowerQuery = query.toLowerCase();
+          entries = entries.map((entry) => ({
+            entry,
+            score: Math.max(bestFuzzyScore([entry.title, entry.url], query), entry.title.toLowerCase().includes(lowerQuery) || entry.url.toLowerCase().includes(lowerQuery) ? 1 : 0)
+          })).filter((item) => item.score > 0).sort((a, b) => b.score - a.score).map((item) => item.entry);
+        }
+        return entries.slice(0, maxResults).map((entry) => ({
+          key: `scope-closed:${entry.idx}:${entry.url}`,
+          label: entry.title,
+          prettyName: entry.url,
+          command: () => SessionStore2.undoCloseTab(window, entry.idx),
+          icon: entry.icon,
+          transient: !0
+        }));
+      }
+      default:
+        return [];
+    }
+  }
+
   // command-palette/index.js
   function doCommand(command) {
     let commandEl = document.getElementById(command);
@@ -4272,7 +4372,9 @@
       }
       if (cmdToExecute) {
         let key = cmdToExecute.key || (isCmdObject ? "direct-command" : cmd);
-        PREFS2.debugLog("Executing command:", key), this.addRecentCommand(cmdToExecute);
+        PREFS2.debugLog("Executing command:", key);
+        if (!cmdToExecute.transient)
+          this.addRecentCommand(cmdToExecute);
         let openUrlBar = cmdToExecute.openUrl;
         if (typeof cmdToExecute.command === "function") {
           if (cmdToExecute.command(window), openUrlBar)
@@ -4477,6 +4579,7 @@
 
         class ZenCommandProvider extends UrlbarProvider {
           _isInPrefixMode = !1;
+          _isInScopeMode = !1;
           get name() {
             return "TestProvider";
           }
@@ -4484,18 +4587,23 @@
             return UrlbarShared.PROVIDER_TYPE.HEURISTIC;
           }
           getPriority() {
-            return this._isInPrefixMode ? 1e4 : 0;
+            return this._isInPrefixMode || this._isInScopeMode ? 1e4 : 0;
           }
           async isActive(context) {
             try {
-              if (this._isInPrefixMode) {
-                if (context.searchMode?.engineName)
-                  return this.dispose(), !1;
-                return !0;
+              if (context.searchMode?.engineName) {
+                if (this._isInPrefixMode)
+                  this.dispose();
+                return this._isInScopeMode = !1, !1;
               }
-              let input = (context.searchString || "").trim(), isPrefixSearch = input.startsWith(PREFS2.prefix);
-              if (context.searchMode?.engineName)
+              if (this._isInPrefixMode)
+                return !0;
+              let input = (context.searchString || "").trim();
+              if (parseScopedSearch(input))
+                return this._isInScopeMode = !0, !0;
+              if (this._isInScopeMode = !1, input.startsWith("@"))
                 return !1;
+              let isPrefixSearch = input.startsWith(PREFS2.prefix);
               if (isPrefixSearch)
                 return !0;
               if (PREFS2.prefixRequired)
@@ -4538,6 +4646,28 @@
                 query = input.substring(PREFS2.prefix.length).trim(), gURLBar2.value = query;
               } else
                 query = input;
+              let scoped = !this._isInPrefixMode ? parseScopedSearch(input) : null;
+              if (scoped) {
+                this._isInScopeMode = !0, PREFS2.setTempMaxRichResults(PREFS2.maxCommandsPrefix);
+                if (context.canceled)
+                  return;
+                let scopedResults = await getScopedSearchResults(scoped.scope, scoped.query, PREFS2.maxCommandsPrefix);
+                if (context.canceled)
+                  return;
+                if (!scopedResults.length) {
+                  addResult({
+                    key: `no-results-${scoped.scope}`,
+                    label: `No matching ${scoped.scope} found`,
+                    command: () => self._closeUrlBar(),
+                    icon: "chrome://browser/skin/zen-icons/info.svg",
+                    transient: !0
+                  });
+                  return;
+                }
+                scopedResults.forEach((cmd, index) => addResult(cmd, index === 0));
+                return;
+              }
+              this._isInScopeMode = !1;
               if (this._isInPrefixMode)
                 PREFS2.setTempMaxRichResults(PREFS2.maxCommandsPrefix);
               else
@@ -4612,7 +4742,7 @@
             }
           }
           dispose(preserveValue = !1) {
-            PREFS2.resetTempMaxRichResults();
+            PREFS2.resetTempMaxRichResults(), this._isInScopeMode = !1;
             let browserWindow = Services.wm.getMostRecentWindow("navigator:browser"), gURLBar2 = browserWindow.gURLBar;
             if (gURLBar2.removeAttribute("zen-cmd-palette-prefix-mode"), browserWindow.document.getElementById("zen-cmd-palette-mode-indicator")?.remove(), this._isInPrefixMode) {
               if (!preserveValue)
