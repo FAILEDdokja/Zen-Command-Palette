@@ -1452,13 +1452,14 @@
     }), commands;
   }
   // command-palette/dynamic-commands/tabs.js
-  async function generateActiveTabCommands() {
+  async function generateActiveTabCommands({ activeOnly = !1 } = {}) {
     let commands = [], tabs = window.gZenWorkspaces?.workspaceEnabled ? window.gZenWorkspaces.allStoredTabs : Array.from(gBrowser.tabs), activeTab = gBrowser?.selectedTab, orderedTabs = [], seenTabs = /* @__PURE__ */ new Set;
     if (activeTab)
       orderedTabs.push(activeTab), seenTabs.add(activeTab);
-    for (let tab of tabs)
-      if (!seenTabs.has(tab))
-        orderedTabs.push(tab), seenTabs.add(tab);
+    if (!activeOnly)
+      for (let tab of tabs)
+        if (!seenTabs.has(tab))
+          orderedTabs.push(tab), seenTabs.add(tab);
     for (let tab of orderedTabs) {
       if (!tab.linkedBrowser)
         continue;
@@ -4047,14 +4048,17 @@
       }
       case "bookmarks": {
         let PlacesUtils2 = getPlacesUtils(), items = query ? await PlacesUtils2.bookmarks.search({ query }) : await PlacesUtils2.bookmarks.getRecent(maxResults);
-        return items.filter((b) => b && b.type === PlacesUtils2.bookmarks.TYPE_BOOKMARK && b.url).slice(0, maxResults).map((b) => ({
-          key: `scope-bookmark:${b.guid || b.url}`,
-          label: b.title || b.url,
-          prettyName: b.url,
-          command: () => openLink(b.url, "new tab"),
-          icon: `page-icon:${b.url}`,
-          transient: !0
-        }));
+        return items.filter((b) => b && b.type === PlacesUtils2.bookmarks.TYPE_BOOKMARK && b.url).slice(0, maxResults).map((b) => {
+          let url = typeof b.url === "string" ? b.url : b.url?.href || String(b.url || "");
+          return {
+            key: `scope-bookmark:${b.guid || url}`,
+            label: b.title || url,
+            prettyName: url,
+            command: () => openLink(url, "new tab"),
+            icon: `page-icon:${url}`,
+            transient: !0
+          };
+        });
       }
       case "history": {
         let PlacesUtils2 = getPlacesUtils(), db = await PlacesUtils2.promiseDBConnection(), rows;
@@ -4284,6 +4288,12 @@
     },
     async generateLiveCommands(useCache = !0, isPrefixMode = !1) {
       let dynamicCommands = await this.generateDynamicCommands(useCache), allCommands = [...commands, ...dynamicCommands];
+      if (!PREFS2.loadActiveTabs) {
+        let activeTabCmds = await generateActiveTabCommands({ activeOnly: !0 });
+        for (let cmd of activeTabCmds)
+          if (!allCommands.some((c) => c.key === cmd.key))
+            allCommands.push(cmd);
+      }
       if (isPrefixMode && this._globalActions) {
         let nativeCommands = this._globalActions.filter((a) => a.commandId).map((a) => ({
           key: a.commandId,
@@ -4646,7 +4656,29 @@
                 query = input.substring(PREFS2.prefix.length).trim(), gURLBar2.value = query;
               } else
                 query = input;
-              let scoped = !this._isInPrefixMode ? parseScopedSearch(input) : null;
+              let addResult = (cmd, isHeuristic = !1) => {
+                if (!cmd)
+                  return;
+                let shortcut = self.getShortcutForCommand(cmd.key), result = new UrlbarResult({
+                  type: UrlbarShared.RESULT_TYPE.DYNAMIC,
+                  source: UrlbarShared.RESULT_SOURCE.OTHER_LOCAL,
+                  payload: {
+                    suggestion: cmd.label,
+                    title: cmd.label,
+                    query: input,
+                    keywords: cmd?.tags,
+                    icon: cmd.icon || "chrome://browser/skin/zen-icons/bolt.svg",
+                    shortcutContent: shortcut,
+                    dynamicType: DYNAMIC_TYPE_NAME,
+                    prettyName: cmd.prettyName,
+                    prettyIcon: cmd.prettyIcon,
+                    accentColor: cmd.accentColor
+                  }
+                });
+                if (isHeuristic)
+                  result.heuristic = !0;
+                return result._zenCmd = cmd, add(this, result), !0;
+              }, scoped = !this._isInPrefixMode ? parseScopedSearch(input) : null;
               if (scoped) {
                 this._isInScopeMode = !0, PREFS2.setTempMaxRichResults(PREFS2.maxCommandsPrefix);
                 if (context.canceled)
@@ -4677,29 +4709,7 @@
               let liveCommands = await self.generateLiveCommands(!0, this._isInPrefixMode);
               if (context.canceled)
                 return;
-              let addResult = (cmd, isHeuristic = !1) => {
-                if (!cmd)
-                  return;
-                let shortcut = self.getShortcutForCommand(cmd.key), result = new UrlbarResult({
-                  type: UrlbarShared.RESULT_TYPE.DYNAMIC,
-                  source: UrlbarShared.RESULT_SOURCE.OTHER_LOCAL,
-                  payload: {
-                    suggestion: cmd.label,
-                    title: cmd.label,
-                    query: input,
-                    keywords: cmd?.tags,
-                    icon: cmd.icon || "chrome://browser/skin/zen-icons/bolt.svg",
-                    shortcutContent: shortcut,
-                    dynamicType: DYNAMIC_TYPE_NAME,
-                    prettyName: cmd.prettyName,
-                    prettyIcon: cmd.prettyIcon,
-                    accentColor: cmd.accentColor
-                  }
-                });
-                if (isHeuristic)
-                  result.heuristic = !0;
-                return result._zenCmd = cmd, add(this, result), !0;
-              }, quickSplitCmd = getQuickSplitCommand(query);
+              let quickSplitCmd = getQuickSplitCommand(query);
               if (quickSplitCmd && !context.canceled)
                 addResult(quickSplitCmd, !0);
               if (this._isInPrefixMode && !query) {
